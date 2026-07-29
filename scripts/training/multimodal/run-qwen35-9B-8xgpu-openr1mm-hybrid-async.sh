@@ -2,11 +2,10 @@
 
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 #
-# Qwen3.5-9B 8xGPU async training script (ray-job mode).
-# The Ray cluster is managed externally — do NOT kill ray or start a new cluster.
+# Qwen3.5-9B Hybrid-async training script.
 #
 # Usage:
-#   bash scripts/training/multimodal/run-qwen35-9B-8xgpu-async.sh [async|sync]
+#   bash scripts/training/multimodal/run-qwen35-9B-8xgpu-openr1mm-hybrid-async.sh [hybrid-async|sync]
 
 set -ex
 set -o pipefail
@@ -30,49 +29,83 @@ MODEL_DIR="${MODEL_DIR:-${EXP_DIR}}"
 DATA_DIR="${DATA_DIR:-${EXP_DIR}}"
 NUM_ROLLOUT="${NUM_ROLLOUT:=200}"
 
+if [ "${MODE}" = "hybrid-async" ]; then
+    ACTOR_GPUS="${HYBRID_ACTOR_GPUS:-4}"
+    ROLLOUT_GPUS="${HYBRID_ROLLOUT_GPUS:-4}"
+    ACTOR_TP_SIZE="${HYBRID_ACTOR_TP_SIZE:-2}"
+    ACTOR_PP_SIZE="${HYBRID_ACTOR_PP_SIZE:-1}"
+    ACTOR_CP_SIZE="${HYBRID_ACTOR_CP_SIZE:-2}"
+    ROLLOUT_TP_SIZE="${HYBRID_ROLLOUT_TP_SIZE:-2}"
+else
+    ACTOR_GPUS=8
+    ROLLOUT_GPUS=8
+    ACTOR_TP_SIZE=2
+    ACTOR_PP_SIZE=1
+    ACTOR_CP_SIZE=2
+    ROLLOUT_TP_SIZE=2
+fi
+
+for value in \
+    "${ACTOR_GPUS}" "${ROLLOUT_GPUS}" "${ACTOR_TP_SIZE}" \
+    "${ACTOR_PP_SIZE}" "${ACTOR_CP_SIZE}" "${ROLLOUT_TP_SIZE}"; do
+    if ! [[ "${value}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Hybrid resource and parallel sizes must be positive integers, got: ${value}" >&2
+        exit 2
+    fi
+done
+if [ "${MODE}" = "hybrid-async" ] && [ "$((ACTOR_GPUS + ROLLOUT_GPUS))" -gt "${NUM_GPUS:-8}" ]; then
+    echo "Hybrid config requests $((ACTOR_GPUS + ROLLOUT_GPUS)) GPUs, but NUM_GPUS=${NUM_GPUS:-8}" >&2
+    exit 2
+fi
+HYBRID_RESOURCE="{\"actor\": [1, ${ACTOR_GPUS}], \"rollout\": [1, ${ROLLOUT_GPUS}]}"
+
 
 CKPT_ARGS=(
-   --hf-checkpoint ${MODEL_DIR}/Qwen3.5-9B
-   --ref-load ${MODEL_DIR}/Qwen3.5-9B
+   --hf-checkpoint "${MODEL_DIR}/Qwen3.5-9B"
+   --ref-load "${MODEL_DIR}/Qwen3.5-9B"
    # --hf-checkpoint ${MODEL_DIR}/Qwen3-VL-4B-Instruct
    --megatron-to-hf-mode bridge
    --warm-hf-checkpoint-page-cache
    # --ref-load ${MODEL_DIR}/Qwen3-VL-4B-Instruct
    # --load ${EXP_DIR}/Qwen3.5-9B_mcore_8xgpu/
-   --save ${EXP_DIR}/Qwen3.5-9B_mcore_8xgpu/
-   --save-interval 100
-   --max-actor-ckpt-to-keep 1
 )
+if [ "${ENABLE_CHECKPOINT_SAVE:-1}" = "1" ]; then
+    CKPT_ARGS+=(
+       --save "${EXP_DIR}/Qwen3.5-9B_mcore_8xgpu/"
+       --save-interval "${SAVE_INTERVAL:-100}"
+       --max-actor-ckpt-to-keep 1
+    )
+fi
 
 PROMPT_SET=${DATA_DIR}/multimodal-open-r1-8k-verified/data/train-00000-of-00001_converted_noextract.parquet
 
 SYSTEM_PROMPT="A conversation between User and Assistant. The user asks a question, and the Assistant solves it. The assistant first thinks about the reasoning process in the mind and then provides the user with the answer. The reasoning process and answer are enclosed within <think> </think> and <answer> </answer> tags, respectively, i.e., <think> reasoning process here </think><answer> answer here </answer>"
 
 ROLLOUT_ARGS=(
-   --prompt-data ${PROMPT_SET}
+   --prompt-data "${PROMPT_SET}"
    --input-key prompt
    --label-key label
    --apply-chat-template
    --rollout-shuffle
    --rm-type openr1mm
    --num-rollout ${NUM_ROLLOUT}
-   --rollout-batch-size 32
-   --n-samples-per-prompt 8
-   --rollout-max-response-len 10240
-   --rollout-max-prompt-len 2048
-   --rollout-max-context-len 12288
-   --rollout-temperature 0.8
-   --global-batch-size 256
+   --rollout-batch-size "${ROLLOUT_BATCH_SIZE:-32}"
+   --n-samples-per-prompt "${N_SAMPLES_PER_PROMPT:-8}"
+   --rollout-max-response-len "${ROLLOUT_MAX_RESPONSE_LEN:-10240}"
+   --rollout-max-prompt-len "${ROLLOUT_MAX_PROMPT_LEN:-2048}"
+   --rollout-max-context-len "${ROLLOUT_MAX_CONTEXT_LEN:-12288}"
+   --rollout-temperature "${ROLLOUT_TEMPERATURE:-0.8}"
+   --global-batch-size "${GLOBAL_BATCH_SIZE:-256}"
    --multimodal-keys '{"image":"image"}'
    --system-prompt "${SYSTEM_PROMPT}"
    --use-streaming-dataset
 )
 
 PERF_ARGS=(
-   --tensor-model-parallel-size 2
+   --tensor-model-parallel-size "${ACTOR_TP_SIZE}"
    --sequence-parallel
-   --pipeline-model-parallel-size 1
-   --context-parallel-size 2
+   --pipeline-model-parallel-size "${ACTOR_PP_SIZE}"
+   --context-parallel-size "${ACTOR_CP_SIZE}"
    --expert-model-parallel-size 1
    --expert-tensor-parallel-size 1
 
@@ -84,7 +117,7 @@ PERF_ARGS=(
    # --micro-batch-size 16
    # --qkv-format bshd
    --use-dynamic-batch-size
-   --max-tokens-per-gpu 12288
+   --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU:-12288}"
    --no-rope-fusion
 )
 
@@ -119,12 +152,17 @@ WANDB_ARGS=(
    --use-clearml
    --use-metrics-service
    --tb-project-name ${PROJECT_NAME}
-   --tb-experiment-name qwen35-9b-GRPO-gpu8-${MODE}-${now}
+   --tb-experiment-name "${TB_EXPERIMENT_NAME:-qwen35-9b-GRPO-gpu${NUM_GPUS:-8}-${MODE}-${now}}"
 )
 
+if [ -n "${TRAIN_SEED:-}" ]; then
+    WANDB_ARGS+=(--seed "${TRAIN_SEED}")
+fi
+
 SGLANG_ARGS=(
-   --rollout-num-gpus-per-engine 2
-   --sglang-mem-fraction-static 0.8
+   --rollout-num-gpus-per-engine "${ROLLOUT_TP_SIZE}"
+   --sglang-mem-fraction-static "${SGLANG_MEM_FRACTION_STATIC:-0.8}"
+   --num-gpus-per-node "${NUM_GPUS:-8}"
 )
 
 MISC_ARGS=(
@@ -139,16 +177,17 @@ MISC_ARGS=(
 )
 
 
-mkdir -p log
-if [ ${MODE} = "hybrid-async" ]; then
+LOG_DIR="${LOG_DIR:-log}"
+mkdir -p "${LOG_DIR}"
+if [ "${MODE}" = "hybrid-async" ]; then
      ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
         --runtime-env-json="${RUNTIME_ENV_JSON}" \
         -- python3 -m relax.entrypoints.train \
-        --resource '{"actor": [1, 4], "rollout": [1, 4]}'\
-   --max-staleness 2 \
+        --resource "${HYBRID_RESOURCE}" \
+        --max-staleness "${MAX_STALENESS:-2}" \
         --num-data-storage-units 1 \
-        --num-iters-per-train-update 2  \
-         --balance-data \
+        --num-iters-per-train-update "${NUM_ITERS_PER_TRAIN_UPDATE:-2}" \
+        --balance-data \
         --hybrid \
         "${MODEL_ARGS[@]}" \
         "${CKPT_ARGS[@]}" \
@@ -158,7 +197,7 @@ if [ ${MODE} = "hybrid-async" ]; then
         "${WANDB_ARGS[@]}" \
         "${PERF_ARGS[@]}" \
         "${SGLANG_ARGS[@]}" \
-        "${MISC_ARGS[@]}"  2>&1 | tee log/qwen35-9b-GRPO-gpu8-hybrid-async-${now}.log
+        "${MISC_ARGS[@]}"  2>&1 | tee "${LOG_DIR}/qwen35-9b-GRPO-gpu${NUM_GPUS:-8}-hybrid-async-${now}.log"
 else
     ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
          --runtime-env-json="${RUNTIME_ENV_JSON}" \
@@ -177,5 +216,5 @@ else
          "${WANDB_ARGS[@]}" \
          "${PERF_ARGS[@]}" \
          "${SGLANG_ARGS[@]}" \
-         "${MISC_ARGS[@]}"  2>&1 | tee log/qwen35-9b-GRPO-gpu8-fully-sync-${now}.log
+         "${MISC_ARGS[@]}"  2>&1 | tee "${LOG_DIR}/qwen35-9b-GRPO-gpu${NUM_GPUS:-8}-fully-sync-${now}.log"
 fi

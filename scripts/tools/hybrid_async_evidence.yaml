@@ -1,0 +1,134 @@
+schema_version: 1
+records:
+  - id: streamrl-stage-balance
+    source:
+      kind: paper
+      title: "StreamRL: Scalable, Heterogeneous, and Elastic RL for LLMs with Disaggregated Stream Generation"
+      date: "2025-04-22"
+      url: https://arxiv.org/html/2504.15930
+    environment:
+      architecture: disaggregated asynchronous rollout and training
+      hardware: 128 NVIDIA H800 GPUs; heterogeneous experiments also use 32 NVIDIA H20 GPUs
+      models: 7B, 32B, and 72B language models
+      response_length: up to 20K tokens in the resource-allocation study
+    configuration:
+      search: enumerate generation/training GPU allocations and optimize each stage's parallel strategy
+      objective: minimize max(generation_time, training_time)
+    result:
+      metric: end-to-end iteration time
+      observation: balanced stage latency produced a reported 1.25x asynchronous-training speedup over an even split
+    transferability:
+      use: Treat rollout and training as a coupled bottleneck and compare only source-valid configurations.
+      limitation: The published cluster is much larger and uses text workloads, so its absolute allocation and speedup are not four-GPU predictions.
+
+  - id: libra-joint-planner
+    source:
+      kind: paper
+      title: "Libra: Efficient Resource Management for Agentic RL Post-Training"
+      date: "2026-06-02"
+      url: https://arxiv.org/abs/2606.03077
+    environment:
+      architecture: disaggregated asynchronous rollout and training
+      hardware: 48 NVIDIA A800 GPUs
+      models: Qwen-family models on Search-R1, R2E-Gym, and DAPO-Math-17K
+      workload: long-tailed agentic and reasoning trajectories
+    configuration:
+      search: jointly enumerate training parallelism and rollout configurations with a predictive cost model
+      objective: minimize max(rollout_time, training_time) under a fixed GPU budget
+    result:
+      metric: throughput
+      observation: the complete system reports up to 3.0x throughput, including planner, elastic execution, and rollout scheduling effects
+    transferability:
+      use: Keep the training topology stable during a run and select a static cross-stage configuration before launch.
+      limitation: The full-system gain includes mechanisms outside this task and cannot be attributed to static configuration alone.
+
+  - id: verl-fully-async-7b
+    source:
+      kind: official_documentation
+      title: veRL Fully Async Policy Trainer
+      date: "2026-02-05"
+      url: https://github.com/verl-project/verl/blob/main/docs/advance/fully_async.md
+    environment:
+      architecture: separated fully asynchronous trainer and rollouter
+      hardware: 32, 64, and 128 NVIDIA H20 GPUs
+      model: Qwen2.5-Math-7B
+      workload: DAPO, 16 responses per prompt, long responses up to 28K tokens
+    configuration:
+      resource_allocations:
+        - total_gpus: 32
+          rollouter_gpus: 16
+          trainer_gpus: 16
+        - total_gpus: 64
+          rollouter_gpus: 32
+          trainer_gpus: 32
+        - total_gpus: 128
+          rollouter_gpus: 64
+          trainer_gpus: 64
+      tuning_rule: move GPUs toward the stage whose peer has a high idle ratio
+    result:
+      metric: total training time
+      observation: reported gains range from 1.70x to 2.67x, with streaming, bounded staleness, and partial rollout all enabled
+    transferability:
+      use: Stage idle time is a direct signal for resource and parallelism selection; preserve freshness settings while comparing configurations.
+      limitation: The gain combines several asynchronous features and uses H20 clusters far larger than the target.
+
+  - id: realhf-plan-search
+    source:
+      kind: paper_and_repository
+      title: "ReaLHF: Optimized RLHF Training for Large Language Models through Parameter Reallocation"
+      date: "2024-06-20"
+      url: https://arxiv.org/abs/2406.14088
+      repository: https://github.com/openpsi-project/ReaLHF
+    environment:
+      architecture: distributed RLHF with per-workload parameter reallocation
+      hardware: multi-GPU clusters
+      models: LLaMA-family 7B through 70B
+    configuration:
+      search: enumerate legal allocations and parallel strategies, estimate cost, then search execution plans
+      dimensions: placement, data parallelism, tensor parallelism, and pipeline parallelism
+    result:
+      metric: PPO training throughput
+      observation: automatic execution-plan discovery outperforms fixed placement in the reported evaluations
+    transferability:
+      use: Generate legal candidates deterministically and let the selector choose among candidate IDs instead of producing free-form parameters.
+      limitation: ReaLHF changes parameter placement between workloads, while this task keeps a static Relax hybrid-async layout.
+
+  - id: areal-dynamic-batching
+    source:
+      kind: paper
+      title: "AReaL: A Large-Scale Asynchronous Reinforcement Learning System for Language Reasoning"
+      date: "2025-05-30"
+      url: https://arxiv.org/html/2505.24298
+    environment:
+      architecture: fully asynchronous generation and training
+      hardware: multi-node GPU clusters
+      models: 1.5B through 32B language models
+      workload: long reasoning responses
+    configuration:
+      mechanism: token-budgeted dynamic micro-batch allocation
+    result:
+      metric: training throughput
+      observation: dynamic batching reports an average 30 percent throughput improvement across model sizes
+    transferability:
+      use: Preserve Relax dynamic batching and its token budget while comparing parallel configurations.
+      limitation: This evidence supports the fixed workload guardrail rather than a specific four-GPU allocation.
+
+  - id: hybridflow-device-mapping
+    source:
+      kind: paper_and_repository
+      title: "HybridFlow: A Flexible and Efficient RLHF Framework"
+      date: "2024-09-27"
+      url: https://arxiv.org/abs/2409.19256
+      repository: https://github.com/verl-project/verl
+    environment:
+      architecture: configurable RLHF dataflow with flexible device mapping
+      hardware: multi-GPU clusters
+      workload: PPO, GRPO, ReMax, and related RL dataflows
+    configuration:
+      mechanism: map model roles to resource pools and use stage-appropriate distributed execution
+    result:
+      metric: end-to-end throughput
+      observation: flexible device mapping and 3D parallel execution avoid forcing every stage onto an identical topology
+    transferability:
+      use: Select actor and rollout parallelism independently while keeping their data contract unchanged.
+      limitation: HybridFlow's colocated resharding results are not direct evidence for Relax's separated four-GPU mode.

@@ -1,0 +1,44 @@
+schema_version: 1
+name: task21-qwen35-9b-4xa800
+mode: hybrid-async
+objective:
+  primary_metric: weighted_step_response_tokens_per_s
+  target_improvement_percent: 10
+hardware:
+  total_gpus: 4
+  gpu_model: NVIDIA A800 80GB PCIe
+  gpu_memory_gib: 80
+  interconnect: PCIe without NVLink
+model:
+  name: Qwen3.5-9B
+  multimodal: true
+  num_layers: 32
+  hidden_size: 4096
+  num_attention_heads: 16
+  num_kv_heads: 4
+workload:
+  rollout_batch_size: 4
+  samples_per_prompt: 4
+  global_batch_size: 16
+  max_prompt_tokens: 2048
+  max_response_tokens: 4096
+  max_context_tokens: 6144
+  max_tokens_per_gpu: 8192
+  max_staleness: 2
+  num_iters_per_train_update: 2
+  measured_runs_per_config: 2
+  steps_per_run: 15
+  warmup_steps: 3
+  steady_windows: 3
+baseline:
+  actor_gpus: 2
+  rollout_gpus: 2
+  actor_tp: 2
+  actor_pp: 1
+  actor_cp: 1
+  rollout_tp: 2
+search:
+  actor_tp_sizes: [1, 2, 4]
+  actor_cp_sizes: [1, 2, 4]
+  rollout_tp_sizes: [1, 2, 4]
+  actor_pp_size: 1
