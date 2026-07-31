@@ -5,7 +5,7 @@
 # Qwen3.5-9B Hybrid-async training script.
 #
 # Usage:
-#   bash scripts/training/multimodal/run-qwen35-9B-8xgpu-openr1mm-hybrid-async.sh [hybrid-async|sync]
+#   bash scripts/training/multimodal/run-qwen35-9B-8xgpu-openr1mm-hybrid-async.sh [hybrid-async|rollout-only|sync]
 
 set -ex
 set -o pipefail
@@ -29,21 +29,37 @@ MODEL_DIR="${MODEL_DIR:-${EXP_DIR}}"
 DATA_DIR="${DATA_DIR:-${EXP_DIR}}"
 NUM_ROLLOUT="${NUM_ROLLOUT:=200}"
 
-if [ "${MODE}" = "hybrid-async" ]; then
-    ACTOR_GPUS="${HYBRID_ACTOR_GPUS:-4}"
-    ROLLOUT_GPUS="${HYBRID_ROLLOUT_GPUS:-4}"
-    ACTOR_TP_SIZE="${HYBRID_ACTOR_TP_SIZE:-2}"
-    ACTOR_PP_SIZE="${HYBRID_ACTOR_PP_SIZE:-1}"
-    ACTOR_CP_SIZE="${HYBRID_ACTOR_CP_SIZE:-2}"
-    ROLLOUT_TP_SIZE="${HYBRID_ROLLOUT_TP_SIZE:-2}"
-else
-    ACTOR_GPUS=8
-    ROLLOUT_GPUS=8
-    ACTOR_TP_SIZE=2
-    ACTOR_PP_SIZE=1
-    ACTOR_CP_SIZE=2
-    ROLLOUT_TP_SIZE=2
-fi
+case "${MODE}" in
+    hybrid-async)
+        ACTOR_GPUS="${HYBRID_ACTOR_GPUS:-4}"
+        ROLLOUT_GPUS="${HYBRID_ROLLOUT_GPUS:-4}"
+        ACTOR_TP_SIZE="${HYBRID_ACTOR_TP_SIZE:-2}"
+        ACTOR_PP_SIZE="${HYBRID_ACTOR_PP_SIZE:-1}"
+        ACTOR_CP_SIZE="${HYBRID_ACTOR_CP_SIZE:-2}"
+        ROLLOUT_TP_SIZE="${HYBRID_ROLLOUT_TP_SIZE:-2}"
+        ;;
+    rollout-only)
+        # Actor parallel sizes are parsed but no actor service is created in debug rollout-only mode.
+        ACTOR_GPUS="${HYBRID_ACTOR_GPUS:-2}"
+        ROLLOUT_GPUS="${HYBRID_ROLLOUT_GPUS:-2}"
+        ACTOR_TP_SIZE="${HYBRID_ACTOR_TP_SIZE:-2}"
+        ACTOR_PP_SIZE="${HYBRID_ACTOR_PP_SIZE:-1}"
+        ACTOR_CP_SIZE="${HYBRID_ACTOR_CP_SIZE:-1}"
+        ROLLOUT_TP_SIZE="${HYBRID_ROLLOUT_TP_SIZE:-2}"
+        ;;
+    sync)
+        ACTOR_GPUS=8
+        ROLLOUT_GPUS=8
+        ACTOR_TP_SIZE=2
+        ACTOR_PP_SIZE=1
+        ACTOR_CP_SIZE=2
+        ROLLOUT_TP_SIZE=2
+        ;;
+    *)
+        echo "Unknown mode: ${MODE} (expected hybrid-async, rollout-only, or sync)" >&2
+        exit 2
+        ;;
+esac
 
 for value in \
     "${ACTOR_GPUS}" "${ROLLOUT_GPUS}" "${ACTOR_TP_SIZE}" \
@@ -164,6 +180,9 @@ SGLANG_ARGS=(
    --sglang-mem-fraction-static "${SGLANG_MEM_FRACTION_STATIC:-0.8}"
    --num-gpus-per-node "${NUM_GPUS:-8}"
 )
+if [ "${SGLANG_DISABLE_RADIX_CACHE:-0}" = "1" ]; then
+    SGLANG_ARGS+=(--sglang-disable-radix-cache)
+fi
 
 MISC_ARGS=(
    # default dropout in megatron is 0.1
@@ -198,6 +217,24 @@ if [ "${MODE}" = "hybrid-async" ]; then
         "${PERF_ARGS[@]}" \
         "${SGLANG_ARGS[@]}" \
         "${MISC_ARGS[@]}"  2>&1 | tee "${LOG_DIR}/qwen35-9b-GRPO-gpu${NUM_GPUS:-8}-hybrid-async-${now}.log"
+elif [ "${MODE}" = "rollout-only" ]; then
+    ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
+        --runtime-env-json="${RUNTIME_ENV_JSON}" \
+        -- python3 -m relax.entrypoints.train \
+        --resource "${HYBRID_RESOURCE}" \
+        --debug-rollout-only \
+        --max-staleness 0 \
+        --num-data-storage-units 1 \
+        --balance-data \
+        "${MODEL_ARGS[@]}" \
+        "${CKPT_ARGS[@]}" \
+        "${ROLLOUT_ARGS[@]}" \
+        "${OPTIMIZER_ARGS[@]}" \
+        "${GRPO_ARGS[@]}" \
+        "${WANDB_ARGS[@]}" \
+        "${PERF_ARGS[@]}" \
+        "${SGLANG_ARGS[@]}" \
+        "${MISC_ARGS[@]}"  2>&1 | tee "${LOG_DIR}/qwen35-9b-GRPO-gpu${NUM_GPUS:-8}-rollout-only-${now}.log"
 else
     ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
          --runtime-env-json="${RUNTIME_ENV_JSON}" \

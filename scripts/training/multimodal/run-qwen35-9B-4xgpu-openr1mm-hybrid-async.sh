@@ -6,18 +6,24 @@ set -euo pipefail
 
 PROFILE=${1:-baseline}
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
+RUN_MODE=hybrid-async
 
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3}"
 export NUM_GPUS=4
+unset SGLANG_DISABLE_RADIX_CACHE
+
+set_baseline_topology() {
+    export HYBRID_ACTOR_GPUS=2
+    export HYBRID_ROLLOUT_GPUS=2
+    export HYBRID_ACTOR_TP_SIZE=2
+    export HYBRID_ACTOR_PP_SIZE=1
+    export HYBRID_ACTOR_CP_SIZE=1
+    export HYBRID_ROLLOUT_TP_SIZE=2
+}
 
 case "${PROFILE}" in
     baseline)
-        export HYBRID_ACTOR_GPUS=2
-        export HYBRID_ROLLOUT_GPUS=2
-        export HYBRID_ACTOR_TP_SIZE=2
-        export HYBRID_ACTOR_PP_SIZE=1
-        export HYBRID_ACTOR_CP_SIZE=1
-        export HYBRID_ROLLOUT_TP_SIZE=2
+        set_baseline_topology
         ;;
     optimized)
         OPTIMIZED_CONFIG=${TASK21_OPTIMIZED_CONFIG:-${SCRIPT_DIR}/configs/task21-qwen35-9b-4xa800-optimized.env}
@@ -29,8 +35,21 @@ case "${PROFILE}" in
         # selected.env is generated from a locally validated numeric candidate.
         source "${OPTIMIZED_CONFIG}"
         ;;
+    sglang-overlap)
+        set_baseline_topology
+        export SGLANG_DISABLE_RADIX_CACHE=1
+        ;;
+    rollout-baseline)
+        RUN_MODE=rollout-only
+        set_baseline_topology
+        ;;
+    rollout-sglang-overlap)
+        RUN_MODE=rollout-only
+        set_baseline_topology
+        export SGLANG_DISABLE_RADIX_CACHE=1
+        ;;
     *)
-        echo "Usage: $0 [baseline|optimized]" >&2
+        echo "Usage: $0 [baseline|optimized|sglang-overlap|rollout-baseline|rollout-sglang-overlap]" >&2
         exit 2
         ;;
 esac
@@ -52,4 +71,4 @@ export PROJECT_NAME="${PROJECT_NAME:-Relax/perf/task21-4xa800}"
 export TB_EXPERIMENT_NAME="${TB_EXPERIMENT_NAME:-qwen35-9b-task21-4xa800-${PROFILE}-seed${TRAIN_SEED}}"
 export LOG_DIR="${LOG_DIR:-${SCRIPT_DIR}/../../../../logs/task21-4xa800/${PROFILE}-seed${TRAIN_SEED}}"
 
-exec bash "${SCRIPT_DIR}/run-qwen35-9B-8xgpu-openr1mm-hybrid-async.sh" hybrid-async
+exec bash "${SCRIPT_DIR}/run-qwen35-9B-8xgpu-openr1mm-hybrid-async.sh" "${RUN_MODE}"

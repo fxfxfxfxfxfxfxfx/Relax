@@ -16,6 +16,7 @@ SCRIPT_PATH = REPO_ROOT / "scripts/tools/hybrid_async_config_advisor.py"
 TARGET_PATH = REPO_ROOT / "scripts/training/multimodal/configs/task21-qwen35-9b-4xa800.yaml"
 EVIDENCE_PATH = REPO_ROOT / "scripts/tools/hybrid_async_evidence.yaml"
 LAUNCHER_PATH = REPO_ROOT / "scripts/training/multimodal/run-qwen35-9B-4xgpu-openr1mm-hybrid-async.sh"
+BASE_LAUNCHER_PATH = REPO_ROOT / "scripts/training/multimodal/run-qwen35-9B-8xgpu-openr1mm-hybrid-async.sh"
 BUNDLED_CONFIG_PATH = REPO_ROOT / "scripts/training/multimodal/configs/task21-qwen35-9b-4xa800-optimized.env"
 
 
@@ -321,11 +322,13 @@ def test_baseline_wrapper_exports_expected_profile(tmp_path):
     fake_bash = fake_bin / "bash"
     fake_bash.write_text(
         "#!/bin/sh\n"
-        "python - <<'PY'\n"
-        "import json, os\n"
+        "python - \"$@\" <<'PY'\n"
+        "import json, os, sys\n"
         "keys = [k for k in os.environ if k.startswith('HYBRID_') or k in "
-        "{'NUM_GPUS', 'ROLLOUT_MAX_RESPONSE_LEN', 'NUM_ROLLOUT'}]\n"
-        "open(os.environ['CAPTURE'], 'w').write(json.dumps({k: os.environ[k] for k in keys}))\n"
+        "{'NUM_GPUS', 'ROLLOUT_MAX_RESPONSE_LEN', 'NUM_ROLLOUT', 'SGLANG_DISABLE_RADIX_CACHE'}]\n"
+        "data = {k: os.environ[k] for k in keys}\n"
+        "data['mode'] = sys.argv[-1]\n"
+        "open(os.environ['CAPTURE'], 'w').write(json.dumps(data))\n"
         "PY\n"
     )
     fake_bash.chmod(0o755)
@@ -344,6 +347,8 @@ def test_baseline_wrapper_exports_expected_profile(tmp_path):
     assert values["HYBRID_ACTOR_TP_SIZE"] == "2"
     assert values["HYBRID_ACTOR_CP_SIZE"] == "1"
     assert values["HYBRID_ROLLOUT_TP_SIZE"] == "2"
+    assert "SGLANG_DISABLE_RADIX_CACHE" not in values
+    assert values["mode"] == "hybrid-async"
 
 
 def test_optimized_wrapper_loads_advisor_env(tmp_path, target):
@@ -376,6 +381,51 @@ def test_optimized_wrapper_loads_advisor_env(tmp_path, target):
     assert values["HYBRID_ACTOR_TP_SIZE"] == str(candidate["config"]["actor_tp"])
     assert values["HYBRID_ACTOR_CP_SIZE"] == str(candidate["config"]["actor_cp"])
     assert values["HYBRID_ROLLOUT_TP_SIZE"] == str(candidate["config"]["rollout_tp"])
+
+
+@pytest.mark.parametrize(
+    ("profile", "expected_mode"),
+    [("sglang-overlap", "hybrid-async"), ("rollout-sglang-overlap", "rollout-only")],
+)
+def test_sglang_overlap_profiles_use_baseline_topology(tmp_path, profile, expected_mode):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    capture = tmp_path / "capture.json"
+    fake_bash = fake_bin / "bash"
+    fake_bash.write_text(
+        "#!/bin/sh\n"
+        "python - \"$@\" <<'PY'\n"
+        "import json, os, sys\n"
+        "keys = [k for k in os.environ if k.startswith('HYBRID_') or k == 'SGLANG_DISABLE_RADIX_CACHE']\n"
+        "data = {k: os.environ[k] for k in keys}\n"
+        "data['mode'] = sys.argv[-1]\n"
+        "open(os.environ['CAPTURE'], 'w').write(json.dumps(data))\n"
+        "PY\n"
+    )
+    fake_bash.chmod(0o755)
+    env = {
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "CAPTURE": str(capture),
+        "HOME": str(tmp_path),
+    }
+    subprocess.run(["/bin/bash", str(LAUNCHER_PATH), profile], env=env, check=True)
+    values = json.loads(capture.read_text())
+    assert values == {
+        "HYBRID_ACTOR_GPUS": "2",
+        "HYBRID_ROLLOUT_GPUS": "2",
+        "HYBRID_ACTOR_TP_SIZE": "2",
+        "HYBRID_ACTOR_PP_SIZE": "1",
+        "HYBRID_ACTOR_CP_SIZE": "1",
+        "HYBRID_ROLLOUT_TP_SIZE": "2",
+        "SGLANG_DISABLE_RADIX_CACHE": "1",
+        "mode": expected_mode,
+    }
+
+
+def test_base_launcher_maps_overlap_env_to_sglang_flag():
+    launcher = BASE_LAUNCHER_PATH.read_text()
+    assert 'if [ "${SGLANG_DISABLE_RADIX_CACHE:-0}" = "1" ]; then' in launcher
+    assert "SGLANG_ARGS+=(--sglang-disable-radix-cache)" in launcher
 
 
 def test_bundled_selected_profile_matches_retained_baseline(target):

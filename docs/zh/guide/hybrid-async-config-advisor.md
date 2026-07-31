@@ -73,6 +73,26 @@ TASK21_SEED=1234 bash \
   scripts/training/multimodal/run-qwen35-9B-4xgpu-openr1mm-hybrid-async.sh optimized
 ```
 
+Qwen3.5 的 Mamba `no_buffer` 策略在 radix cache 开启时会关闭 SGLang overlap scheduler。对前缀复用率很低的
+RL rollout，可用独立 profile 关闭 radix cache 并启用 overlap scheduler，资源拓扑与 baseline 保持一致：
+
+```bash
+TASK21_SEED=1234 bash \
+  scripts/training/multimodal/run-qwen35-9B-4xgpu-openr1mm-hybrid-async.sh sglang-overlap
+```
+
+先隔离训练侧验证 rollout 吞吐时，使用对应的 rollout-only profiles：
+
+```bash
+TASK21_SEED=1234 NUM_ROLLOUT=3 bash \
+  scripts/training/multimodal/run-qwen35-9B-4xgpu-openr1mm-hybrid-async.sh rollout-baseline
+TASK21_SEED=1234 NUM_ROLLOUT=3 bash \
+  scripts/training/multimodal/run-qwen35-9B-4xgpu-openr1mm-hybrid-async.sh rollout-sglang-overlap
+```
+
+该 profile 以 prefix cache hit rate 接近零为适用条件。报告中同时给出 rollout-only 和完整 Hybrid-async
+结果，避免把推理侧加速直接等同于端到端训练加速。
+
 正式对比使用 seed `1234` 和 `5678` 各运行一次。每次排除前 3 step，将后 12 step 划分为三个连续的
 四步窗口。两套配置保持模型、数据、采样参数、有效 batch、staleness 和 checkpoint 行为一致。
 
